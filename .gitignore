@@ -1,4 +1,3 @@
-mirror.log
-serve.log
 push.log
 staged-push*.log
+verify-*.log

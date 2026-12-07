@@ -1,68 +1,87 @@
-// Mirrors https://hastewebport.pages.dev using the manifest the site's own service worker ships.
-// Writes the exact production paths (Build/*.partNNN, StreamingAssets/...), so the site's real
-// sw.js can stitch and decompress them locally with no changes.
+// Mirrors the Haste web port into a local directory.
+//
+// The site is a Unity WebGL player served through a service worker: the ~1 GB data file is split
+// into 20 MiB `.partNNN` pieces, and sw.js stitches + gunzips them in the browser. Mirroring the
+// exact production paths means the site's real service worker works unchanged.
+//
+// Two things make a naive download wrong, and both are handled here:
+//   1. Production answers every unknown path with index.html (SPA fallback, HTTP 200). Downloading
+//      blindly saves HTML under a .js/.bundle name, and the build only fails later inside Unity.
+//      Every file below is therefore validated by content type (and a marker where useful).
+//   2. The piece manifest in sw.js does not list everything the game needs. The Unity loader
+//      (Build/WebBuild.loader.js) and the Addressables content (StreamingAssets/aa/*) are served
+//      as plain files and must be discovered separately, or the game boots to a dead canvas.
+//
+// Usage: node tools/mirror.mjs [outputDir]     (default: the repo root)
+//   HASTE_ORIGIN=https://... node tools/mirror.mjs   to mirror a different deployment
 import fs from "node:fs";
 import path from "node:path";
 
-const ORIGIN = "https://hastewebport.pages.dev";
-const ROOT = path.resolve(import.meta.dirname, "..");
+const ORIGIN = (process.env.HASTE_ORIGIN || "https://hastewebport.pages.dev").replace(/\/+$/, "");
+const OUT = path.resolve(process.argv[2] || path.join(import.meta.dirname, ".."));
 const CONCURRENCY = 5;
+const AA = "StreamingAssets/aa";
 
-const sw = fs.readFileSync(path.join(ROOT, "sw.js"), "utf8");
-const marker = "const FILES = ";
-const start = sw.indexOf(marker) + marker.length;
-const end = sw.indexOf("};\n", start) + 1;
-if (start < marker.length) throw new Error("FILES manifest not found in sw.js");
-const FILES = JSON.parse(sw.slice(start, end));
+const human = (n) => (n / 1048576).toFixed(1) + " MiB";
+const urlFor = (rel) => ORIGIN + "/" + rel.split("/").map(encodeURIComponent).join("/");
 
-const jobs = [];
-for (const [rel, info] of Object.entries(FILES)) {
-  const parts = info.parts
-    ? Array.from({ length: info.parts }, (_, i) => rel + ".part" + String(i).padStart(3, "0"))
-    : [rel];
-  parts.forEach((relPath, i) => {
-    const expected = info.parts
-      ? (i < info.parts - 1 ? info.chunk : info.size - info.chunk * (info.parts - 1))
-      : info.size;
-    jobs.push({ relPath, expected });
-  });
-}
+let saved = 0;
+let skipped = 0;
+let bytes = 0;
+const failed = [];
 
-const SIMPLE = ["index.html", "sw.js", "loading-cat.png", "port-pfp.png"];
-
-let done = 0;
-let failed = 0;
-const totalBytes = jobs.reduce((a, j) => a + j.expected, 0);
-
-function human(n) {
-  return (n / 1024 / 1024).toFixed(1) + " MiB";
-}
-
-async function fetchTo(relPath, expected) {
-  const dest = path.join(ROOT, relPath);
-  if (fs.existsSync(dest) && fs.statSync(dest).size === expected) {
-    done++;
-    return;
-  }
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  for (let attempt = 1; attempt <= 3; attempt++) {
+async function fetchWithRetry(rel, attempts = 3) {
+  let lastErr;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      const res = await fetch(ORIGIN + "/" + relPath.split("/").map(encodeURIComponent).join("/"));
+      const res = await fetch(urlFor(rel));
       if (!res.ok) throw new Error("HTTP " + res.status);
       const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length !== expected) throw new Error(`size ${buf.length} != ${expected}`);
-      fs.writeFileSync(dest, buf);
-      done++;
-      if (done % 10 === 0) console.log(`[${done}/${jobs.length}] ${relPath} ${human(expected)}`);
-      return;
+      return { buf, type: res.headers.get("content-type") || "" };
     } catch (err) {
-      if (attempt === 3) {
-        failed++;
-        console.error(`FAIL ${relPath}: ${err.message}`);
-        return;
-      }
-      await new Promise((r) => setTimeout(r, 1000 * attempt));
+      lastErr = err;
+      if (attempt < attempts) await new Promise((r) => setTimeout(r, 1000 * attempt));
     }
+  }
+  throw lastErr;
+}
+
+// Validates, then writes atomically so an interrupted run never leaves a truncated asset behind.
+// Large pieces are skipped when the file already has the exact expected size; the small files
+// are always re-checked, since their size alone is not proof of content.
+async function grab(rel, { allowHtml = false, marker = null, expectedSize = null, quiet = false } = {}) {
+  const dest = path.join(OUT, rel);
+  if (expectedSize != null && fs.existsSync(dest) && fs.statSync(dest).size === expectedSize) {
+    skipped++;
+    return null;
+  }
+
+  const { buf, type } = await fetchWithRetry(rel);
+  if (!allowHtml && type.includes("text/html")) {
+    throw new Error(`missing upstream (served SPA fallback HTML): ${rel}`);
+  }
+  if (expectedSize != null && buf.length !== expectedSize) {
+    throw new Error(`wrong size for ${rel}: got ${buf.length}, expected ${expectedSize}`);
+  }
+  if (marker && !buf.toString("latin1").includes(marker)) {
+    throw new Error(`unexpected content for ${rel} (marker ${JSON.stringify(marker)} not found)`);
+  }
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = dest + ".part";
+  fs.writeFileSync(tmp, buf);
+  fs.renameSync(tmp, dest);
+  saved++;
+  bytes += buf.length;
+  if (!quiet && saved % 15 === 0) console.log(`  ${saved} files, ${human(bytes)}`);
+  return buf;
+}
+
+async function attempt(label, fn) {
+  try {
+    await fn();
+  } catch (err) {
+    failed.push(`${label}: ${err.message}`);
+    console.error(`FAIL ${label}: ${err.message}`);
   }
 }
 
@@ -70,24 +89,105 @@ async function pool(items, n, fn) {
   let i = 0;
   await Promise.all(
     Array.from({ length: n }, async () => {
-      while (i < items.length) {
-        const item = items[i++];
-        await fn(item);
-      }
+      while (i < items.length) await fn(items[i++]);
     })
   );
 }
 
-const t0 = Date.now();
-console.log(`mirroring ${jobs.length} files, ${human(totalBytes)} total`);
-
-await pool(jobs, CONCURRENCY, (j) => fetchTo(j.relPath, j.expected));
-
-for (const relPath of SIMPLE) {
-  if (fs.existsSync(path.join(ROOT, relPath))) continue;
-  const res = await fetch(ORIGIN + "/" + relPath);
-  fs.writeFileSync(path.join(ROOT, relPath), Buffer.from(await res.arrayBuffer()));
+// The service worker carries the authoritative list of split files and their exact byte sizes.
+function parseManifest(swText) {
+  const markerText = "const FILES = ";
+  const start = swText.indexOf(markerText) + markerText.length;
+  if (start < markerText.length) throw new Error("no FILES manifest in sw.js");
+  const end = swText.indexOf("};\n", start) + 1;
+  return JSON.parse(swText.slice(start, end));
 }
 
-console.log(`finished in ${((Date.now() - t0) / 1000).toFixed(1)}s — ok:${done} failed:${failed}`);
-if (failed) process.exitCode = 1;
+async function mirrorSplitFiles() {
+  const swBuf = await grab("sw.js", { marker: "const FILES =" });
+  const FILES = parseManifest(swBuf.toString("utf8"));
+
+  const jobs = [];
+  for (const [rel, info] of Object.entries(FILES)) {
+    const pieces = info.parts
+      ? Array.from({ length: info.parts }, (_, i) => rel + ".part" + String(i).padStart(3, "0"))
+      : [rel];
+    pieces.forEach((relPath, i) => {
+      const expected = info.parts
+        ? i < info.parts - 1
+          ? info.chunk
+          : info.size - info.chunk * (info.parts - 1)
+        : info.size;
+      jobs.push({ relPath, expected });
+    });
+  }
+
+  console.log(`split files: ${jobs.length} pieces, ${human(jobs.reduce((a, j) => a + j.expected, 0))}`);
+  await pool(jobs, CONCURRENCY, (job) =>
+    attempt(job.relPath, () => grab(job.relPath, { expectedSize: job.expected, quiet: true }))
+  );
+}
+
+async function mirrorAddressables() {
+  await grab(`${AA}/settings.json`, { marker: "m_CatalogLocations" });
+  const catalog = await grab(`${AA}/catalog.bin`);
+  await grab(`${AA}/catalog.hash`);
+
+  const printable = catalog.toString("latin1").match(/[\x20-\x7e]{4,}/g) || [];
+  const names = [
+    ...new Set(
+      printable.map((s) => (s.match(/[A-Za-z0-9_().\-]+\.bundle/) || [])[0]).filter(Boolean)
+    ),
+  ];
+
+  // The catalog carries a RuntimePath placeholder plus the platform folder it was built for,
+  // and lists both hashed and plain names; only some of those exist upstream.
+  const bases = [`${AA}/`, `${AA}/StandaloneWindows64/`, `${AA}/WebGL/`];
+  let found = 0;
+
+  for (const name of names) {
+    let located = null;
+    for (const base of bases) {
+      try {
+        const head = await fetch(urlFor(base + name), { method: "HEAD" });
+        const type = head.headers.get("content-type") || "";
+        if (head.ok && !type.includes("text/html")) {
+          located = base + name;
+          break;
+        }
+      } catch {
+        /* try the next candidate folder */
+      }
+    }
+    if (!located) continue;
+    await attempt(located, () => grab(located, { quiet: true }));
+    found++;
+  }
+
+  if (!found) throw new Error("catalog listed no bundles that exist upstream");
+  console.log(`addressables: ${found} of ${names.length} catalog names resolved`);
+}
+
+console.log(`mirroring ${ORIGIN} -> ${OUT}`);
+const t0 = Date.now();
+
+await attempt("page shell", () =>
+  grab("index.html", { allowHtml: true, marker: "WebBuild.loader.js" })
+);
+await attempt("images", async () => {
+  await grab("loading-cat.png");
+  await grab("port-pfp.png");
+});
+// Served as a plain file by production; without it the page 404s and never starts Unity.
+await attempt("unity loader", () => grab("Build/WebBuild.loader.js", { marker: "createUnityInstance" }));
+
+await attempt("split files", mirrorSplitFiles);
+await attempt("addressables", mirrorAddressables);
+
+const seconds = ((Date.now() - t0) / 1000).toFixed(1);
+console.log(`\nwrote ${saved} files (${human(bytes)}), skipped ${skipped} already present, in ${seconds}s`);
+if (failed.length) {
+  console.error(`\n${failed.length} failure(s):`);
+  for (const f of failed) console.error("  " + f);
+  process.exitCode = 1;
+}
