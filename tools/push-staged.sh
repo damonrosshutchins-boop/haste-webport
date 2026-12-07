@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Pushes this mirror to GitHub in stages.
 #
-# A single ~1.2 GB push does not survive this connection: it dies part-way with
+# A single ~1.2 GB push does not survive some connections: it dies part-way with
 # "schannel: SEC_E_MESSAGE_ALTERED" or "bad record mac", which is the Windows TLS backend (often
 # with antivirus/proxy interception) corrupting large streams. Two things fix it:
 #   - git's OpenSSL backend instead of schannel
 #   - several smaller commits, each pushed on its own, with retries
 #
-# Run from anywhere; it operates on the repo that contains it.
+# Safe to re-run: slices that are already committed still get pushed, so a run interrupted by a
+# dead connection is finished by running it again.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -32,14 +33,20 @@ push_retry() {
   return 1
 }
 
+# Commits the slice if there is anything new, then always pushes — including when the commit
+# already exists from an earlier run whose push did not complete.
 stage() {
   local msg="$1"; shift
-  git add -- "$@"
-  if git diff --cached --quiet; then
-    echo "SKIP (nothing to commit): $msg"
-    return 0
+  if ! git add -- "$@" 2>&1; then
+    echo "FAILED to stage (bad pathspec?): $msg"
+    return 1
   fi
-  git -c user.name="$NAME" -c user.email="$EMAIL" commit -q -m "$msg"
+  if git diff --cached --quiet; then
+    echo "-- nothing new to commit: $msg"
+  elif ! git -c user.name="$NAME" -c user.email="$EMAIL" commit -q -m "$msg"; then
+    echo "FAILED to commit: $msg"
+    return 1
+  fi
   push_retry "$msg"
 }
 
@@ -66,4 +73,11 @@ data_slice 48 52 || exit 1
 
 stage "Haste web port: cutscene video" StreamingAssets/Video || exit 1
 
-echo "ALL PUSHED"
+# Only claim success if the remote really has this commit.
+local_head="$(git rev-parse HEAD)"
+remote_head="$(git ls-remote "$REMOTE" main 2>/dev/null | cut -f1)"
+if [ "$local_head" != "$remote_head" ]; then
+  echo "NOT PUSHED: local $local_head, remote ${remote_head:-<none>}"
+  exit 1
+fi
+echo "ALL PUSHED: $remote_head"

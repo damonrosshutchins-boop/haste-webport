@@ -160,8 +160,14 @@ async function mirrorAddressables() {
       }
     }
     if (!located) continue;
-    await attempt(located, () => grab(located, { quiet: true }));
-    found++;
+    // Count only what actually landed: a failed write must not be reported as resolved.
+    try {
+      await grab(located, { quiet: true });
+      found++;
+    } catch (err) {
+      failed.push(`${located}: ${err.message}`);
+      console.error(`FAIL ${located}: ${err.message}`);
+    }
   }
 
   if (!found) throw new Error("catalog listed no bundles that exist upstream");
