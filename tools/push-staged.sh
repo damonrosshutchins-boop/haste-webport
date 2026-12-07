@@ -37,6 +37,8 @@ push_retry() {
 # already exists from an earlier run whose push did not complete.
 stage() {
   local msg="$1"; shift
+  # Start from a clean index so a change the user staged by hand is never folded into a slice.
+  git reset -q
   if ! git add -- "$@" 2>&1; then
     echo "FAILED to stage (bad pathspec?): $msg"
     return 1
@@ -80,4 +82,10 @@ if [ "$local_head" != "$remote_head" ]; then
   echo "NOT PUSHED: local $local_head, remote ${remote_head:-<none>}"
   exit 1
 fi
+if [ -n "$(git status --porcelain)" ]; then
+  echo "UNCOMMITTED OR UNTRACKED WORK REMAINS — not everything is pushed:"
+  git status --porcelain | head -10
+  exit 1
+fi
+
 echo "ALL PUSHED: $remote_head"

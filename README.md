@@ -28,6 +28,7 @@ as well as through the service worker.
 ```sh
 node tools/mirror.mjs                    # refresh this directory
 node tools/mirror.mjs /path/to/copy      # or mirror into a clean directory
+HASTE_ORIGIN=https://other.example node tools/mirror.mjs   # different source deployment
 ```
 
 Two things make a naive download wrong, and `mirror.mjs` handles both:

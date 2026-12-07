@@ -1,4 +1,4 @@
-// Mirrors the Haste web port into a local directory.
+// Mirrors the Haste web port into a local directory. HASTE_ORIGIN overrides the source deployment.
 //
 // The site is a Unity WebGL player served through a service worker: the ~1 GB data file is split
 // into 20 MiB `.partNNN` pieces, and sw.js stitches + gunzips them in the browser. Mirroring the
@@ -76,6 +76,14 @@ async function grab(rel, { allowHtml = false, marker = null, expectedSize = null
   return buf;
 }
 
+// For callers that need the bytes back: a skipped file has no buffer, and that must be an error
+// rather than a null that gets dereferenced later.
+async function grabBody(rel, opts = {}) {
+  const buf = await grab(rel, opts);
+  if (!buf) throw new Error(`no contents returned for ${rel}`);
+  return buf;
+}
+
 async function attempt(label, fn) {
   try {
     await fn();
@@ -104,7 +112,7 @@ function parseManifest(swText) {
 }
 
 async function mirrorSplitFiles() {
-  const swBuf = await grab("sw.js", { marker: "const FILES =" });
+  const swBuf = await grabBody("sw.js", { marker: "const FILES =" });
   const FILES = parseManifest(swBuf.toString("utf8"));
 
   const jobs = [];
@@ -130,7 +138,7 @@ async function mirrorSplitFiles() {
 
 async function mirrorAddressables() {
   await grab(`${AA}/settings.json`, { marker: "m_CatalogLocations" });
-  const catalog = await grab(`${AA}/catalog.bin`);
+  const catalog = await grabBody(`${AA}/catalog.bin`);
   await grab(`${AA}/catalog.hash`);
 
   const printable = catalog.toString("latin1").match(/[\x20-\x7e]{4,}/g) || [];
@@ -180,10 +188,9 @@ const t0 = Date.now();
 await attempt("page shell", () =>
   grab("index.html", { allowHtml: true, marker: "WebBuild.loader.js" })
 );
-await attempt("images", async () => {
-  await grab("loading-cat.png");
-  await grab("port-pfp.png");
-});
+// Separate attempts: one missing image must not skip the other.
+await attempt("loading image", () => grab("loading-cat.png"));
+await attempt("avatar image", () => grab("port-pfp.png"));
 // Served as a plain file by production; without it the page 404s and never starts Unity.
 await attempt("unity loader", () => grab("Build/WebBuild.loader.js", { marker: "createUnityInstance" }));
 
