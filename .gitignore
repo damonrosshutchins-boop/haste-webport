@@ -1,3 +1,4 @@
 push.log
 staged-push*.log
 verify-*.log
+*.part

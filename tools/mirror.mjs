@@ -69,7 +69,7 @@ async function grab(rel, { allowHtml = false, marker = null, expectedSize = null
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   const tmp = dest + ".part";
   fs.writeFileSync(tmp, buf);
-  fs.renameSync(tmp, dest);
+  replaceWithRetry(tmp, dest);
   saved++;
   bytes += buf.length;
   if (!quiet && saved % 15 === 0) console.log(`  ${saved} files, ${human(bytes)}`);
@@ -78,10 +78,55 @@ async function grab(rel, { allowHtml = false, marker = null, expectedSize = null
 
 // For callers that need the bytes back: a skipped file has no buffer, and that must be an error
 // rather than a null that gets dereferenced later.
+// A dropped HEAD is indistinguishable from "this file is not deployed", so it is retried; if it
+// still fails the run reports a failure rather than a quietly smaller mirror.
+async function probe(url) {
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, { method: "HEAD" });
+      return { ok: res.ok, type: res.headers.get("content-type") || "" };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 500 * attempt));
+    }
+  }
+  throw lastErr;
+}
+
 async function grabBody(rel, opts = {}) {
   const buf = await grab(rel, opts);
   if (!buf) throw new Error(`no contents returned for ${rel}`);
   return buf;
+}
+
+// Windows can refuse to replace an existing file (EPERM/EBUSY) when something else has it open —
+// a browser, the local server, or a scanner. Retry, then fall back to removing the destination
+// first, which succeeds in cases where replace-existing is rejected. No temp file is ever left.
+function replaceWithRetry(tmp, dest) {
+  let lastErr;
+  for (let attempt = 1; attempt <= 6; attempt++) {
+    try {
+      fs.renameSync(tmp, dest);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (err.code === "EPERM" || err.code === "EACCES" || err.code === "EBUSY") {
+        try {
+          fs.rmSync(dest, { force: true, maxRetries: 3 });
+          fs.renameSync(tmp, dest);
+          return;
+        } catch {
+          /* still busy; wait and try again */
+        }
+      }
+      if (attempt < 6) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100 * attempt);
+      }
+    }
+  }
+  fs.rmSync(tmp, { force: true });
+  throw lastErr;
 }
 
 async function attempt(label, fn) {
@@ -155,19 +200,27 @@ async function mirrorAddressables() {
 
   for (const name of names) {
     let located = null;
+    let probeError = null;
     for (const base of bases) {
       try {
-        const head = await fetch(urlFor(base + name), { method: "HEAD" });
-        const type = head.headers.get("content-type") || "";
-        if (head.ok && !type.includes("text/html")) {
+        const head = await probe(urlFor(base + name));
+        if (head.ok && !head.type.includes("text/html")) {
           located = base + name;
           break;
         }
-      } catch {
-        /* try the next candidate folder */
+      } catch (err) {
+        probeError = err;
       }
     }
-    if (!located) continue;
+    if (!located) {
+      // The catalog lists both hashed and plain variants, so "not deployed" is normal; being
+      // unable to check at all is not, and must not pass as a clean run.
+      if (probeError) {
+        failed.push(`${name}: could not be probed (${probeError.message})`);
+        console.error(`FAIL probe ${name}: ${probeError.message}`);
+      }
+      continue;
+    }
     // Count only what actually landed: a failed write must not be reported as resolved.
     try {
       await grab(located, { quiet: true });

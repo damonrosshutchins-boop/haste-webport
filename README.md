@@ -55,8 +55,7 @@ whatever failed.
 - `StreamingAssets/aa/` — Addressables catalog, settings and bundles
 - `tools/serve.mjs` — loopback static server (Range, HEAD, no traversal)
 - `tools/mirror.mjs` — re-download the build
-- `tools/push-staged.sh` — staged push for a slow/unstable connection; safe to re-run and only
-  reports success after confirming the remote head matches
+- `tools/push-staged.sh` — staged push (see Pushing below)
 
 ## Pushing
 
