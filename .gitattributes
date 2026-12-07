@@ -1,0 +1,5 @@
+# Game assets must stay byte-exact
+*.unityweb binary
+*.webm binary
+*.part??? binary
+*.bundle binary
